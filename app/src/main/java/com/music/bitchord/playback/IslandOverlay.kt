@@ -524,4 +524,72 @@ private fun ExpandedCard(
                                 }
                                 dragging = null
                             },
-                            onDragCancel = { dragging = nul
+                            onDragCancel = { dragging = null },
+                        )
+                    },
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color(0x40FFFFFF)),
+                )
+                Box(
+                    Modifier
+                        .fillMaxWidth(fraction)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color.White),
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            BasicText(
+                text = "-" + formatTime((dur - shownPos).coerceAtLeast(0L)),
+                style = TextStyle(color = Color(0xFFB0B0B0), fontSize = 11.sp),
+            )
+        }
+
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(top = 4.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IslandIcon(Icons.Rounded.SkipPrevious, 28.dp) { onPrev(); onInteract() }
+            IslandIcon(if (s.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow, 36.dp) {
+                onToggle(); onInteract()
+            }
+            IslandIcon(Icons.Rounded.SkipNext, 28.dp) { onNext(); onInteract() }
+        }
+    }
+}
+
+@Composable
+private fun IslandIcon(icon: ImageVector, size: Dp, onClick: () -> Unit) {
+    Icon(
+        imageVector = icon,
+        contentDescription = null,
+        tint = Color.White,
+        modifier = Modifier
+            .tap(onClick)
+            .padding(8.dp)
+            .size(size),
+    )
+}
+
+/** clickable tanpa riak/abu-abu, karena overlay tidak punya MaterialTheme. */
+@Composable
+private fun Modifier.tap(onClick: () -> Unit): Modifier =
+    clickable(
+        interactionSource = remember { MutableInteractionSource() },
+        indication = null,
+        onClick = onClick,
+    )
+
+private fun formatTime(ms: Long): String {
+    val total = (ms / 1000).coerceAtLeast(0)
+    return "%d:%02d".format(total / 60, total % 60)
+}
