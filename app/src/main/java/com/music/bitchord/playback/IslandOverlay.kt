@@ -6,22 +6,39 @@ import android.graphics.PixelFormat
 import android.provider.Settings
 import android.view.Gravity
 import android.view.WindowManager
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -29,10 +46,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -43,6 +64,7 @@ import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.setViewTreeLifecycleOwner
 import androidx.lifecycle.setViewTreeViewModelStoreOwner
+import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -50,13 +72,38 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import coil3.compose.AsyncImage
 import com.google.common.util.concurrent.ListenableFuture
+import com.music.bitchord.data.lyrics.LyricLine
+import com.music.bitchord.data.lyrics.LyricsRepository
+import com.music.bitchord.data.settings.AppSettings
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * PlaybackService menaruh baris lirik yang sedang dinyanyikan di
+ * `playlistMetadata.subtitle` dengan awalan ini (lihat updateLyricSubtitle).
+ * Tanpa awalan ini, subtitle hanyalah nama artis, artinya belum ada lirik.
+ */
+private const val LYRIC_PREFIX = "\u266A "
+
+/** Berapa lama kartu yang terbuka dibiarkan sebelum menciut sendiri. */
+private const val AUTO_COLLAPSE_MS = 6000L
 
 private data class IslandUi(
     val title: String = "",
     val artist: String = "",
     val playing: Boolean = false,
+    /** Uri atau ByteArray; keduanya bisa langsung dimakan Coil. */
+    val artwork: Any? = null,
+    /** Baris lirik saat ini, null kalau belum ada lirik. */
+    val lyric: String? = null,
 )
 
 /** Pemilik lifecycle palsu supaya ComposeView bisa hidup di luar Activity. */
@@ -86,11 +133,22 @@ object IslandOverlay {
     private var future: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
 
+    // Lirik: utamanya dari PlaybackService (subtitle). Kalau sampai 3 detik
+    // service belum memberi lirik, overlay mengambil sendiri sebagai cadangan.
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var base = IslandUi()
+    private var serviceLyric: String? = null
+    private var ownLyric: String? = null
+    private var ownLines: List<LyricLine>? = null
+    private var trackId: String? = null
+    private var fetchJob: Job? = null
+    private var tickJob: Job? = null
+
     private val listener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) = update(player)
     }
 
-    /** Panggil di AKHIR PlaybackService.onCreate(). */
+    /** Panggil di AKHIR PlaybackService.onCreate() (atau Application.onCreate seperti sekarang). */
     fun start(context: Context) {
         val app = context.applicationContext
         if (view != null || future != null) return
@@ -108,7 +166,22 @@ object IslandOverlay {
             c.addListener(listener)
             update(c)
             show(app)
+            tickJob?.cancel()
+            tickJob = scope.launch {
+                while (isActive) {
+                    tick()
+                    delay(400)
+                }
+            }
         }, ContextCompat.getMainExecutor(app))
+    }
+
+    /**
+     * Coba tampilkan lagi setelah izin "Tampil di atas aplikasi lain" diberikan.
+     * Aman dipanggil berulang, mis. dari MainActivity.onResume().
+     */
+    fun refresh(context: Context) {
+        if (controller != null) show(context.applicationContext)
     }
 
     /** Panggil di PlaybackService.onDestroy(). */
@@ -123,6 +196,9 @@ object IslandOverlay {
         view = null
         owner?.destroy()
         owner = null
+        fetchJob?.cancel()
+        tickJob?.cancel()
+        trackId = null
         controller?.removeListener(listener)
         future?.let { MediaController.releaseFuture(it) }
         future = null
@@ -131,11 +207,79 @@ object IslandOverlay {
 
     private fun update(p: Player) {
         val m = p.mediaMetadata
-        ui.value = IslandUi(
+        serviceLyric = p.playlistMetadata.subtitle
+            ?.toString()
+            ?.takeIf { it.startsWith(LYRIC_PREFIX) }
+            ?.removePrefix(LYRIC_PREFIX)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        val id = p.currentMediaItem?.mediaId
+        if (id != trackId) {
+            trackId = id
+            ownLines = null
+            ownLyric = null
+            fetchOwnLyrics(p)
+        }
+        base = IslandUi(
             title = m.title?.toString().orEmpty(),
             artist = (m.artist ?: m.albumArtist)?.toString().orEmpty(),
             playing = p.isPlaying,
+            artwork = m.artworkUri ?: m.artworkData,
         )
+        publish()
+    }
+
+    private fun publish() {
+        ui.value = base.copy(lyric = serviceLyric ?: ownLyric)
+    }
+
+    /** Cadangan: ambil lirik sendiri kalau service belum memberi lirik setelah 3 detik. */
+    private fun fetchOwnLyrics(p: Player) {
+        fetchJob?.cancel()
+        val item = p.currentMediaItem ?: return
+        val id = item.mediaId
+        val title = item.mediaMetadata.title?.toString().orEmpty()
+        if (title.isBlank()) return
+        val artist = (item.mediaMetadata.artist ?: item.mediaMetadata.albumArtist)?.toString().orEmpty()
+        val album = item.mediaMetadata.albumTitle?.toString()
+        fetchJob = scope.launch {
+            delay(3000)
+            if (serviceLyric != null || trackId != id) return@launch
+            if (!AppSettings.syncedLyrics.value) return@launch
+            val duration = controller?.duration?.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
+            val found = withContext(Dispatchers.IO) {
+                runCatching {
+                    LyricsRepository.lyrics(
+                        videoId = id,
+                        title = title,
+                        artist = artist,
+                        durationMs = duration,
+                        album = album,
+                        sources = AppSettings.lyricsSources.value,
+                        order = AppSettings.lyricsSourceOrder.value,
+                        prioritizeSyllableSync = AppSettings.prioritizeSyllableSync.value,
+                    )
+                }.getOrNull()
+            }
+            if (trackId == id) {
+                ownLines = found?.lines
+                tick()
+            }
+        }
+    }
+
+    /** Cari baris lirik cadangan yang sesuai posisi lagu sekarang. */
+    private fun tick() {
+        val c = controller ?: return
+        val lines = ownLines
+        if (lines.isNullOrEmpty() || serviceLyric != null || !c.isPlaying) return
+        val pos = c.currentPosition
+        val line = lines.lastOrNull { it.timeMs <= pos }
+        val text = line?.takeIf { !it.isGap && it.text.isNotBlank() }?.text
+        if (text != ownLyric) {
+            ownLyric = text
+            publish()
+        }
     }
 
     private fun show(app: Context) {
@@ -152,6 +296,12 @@ object IslandOverlay {
                     onPrev = { controller?.seekToPreviousMediaItem() },
                     onToggle = { controller?.let { if (it.isPlaying) it.pause() else it.play() } },
                     onNext = { controller?.seekToNextMediaItem() },
+                    onSeek = { controller?.seekTo(it) },
+                    progress = {
+                        controller?.let { c ->
+                            c.currentPosition to (c.duration.takeIf { d -> d != C.TIME_UNSET && d > 0 } ?: 0L)
+                        } ?: (0L to 0L)
+                    },
                 )
             }
         }
@@ -182,14 +332,17 @@ private fun Island(
     onPrev: () -> Unit,
     onToggle: () -> Unit,
     onNext: () -> Unit,
+    onSeek: (Long) -> Unit,
+    progress: () -> Pair<Long, Long>,
 ) {
     var expanded by remember { mutableStateOf(false) }
+    // Naik setiap kali pengguna menyentuh sesuatu di kartu, supaya timer
+    // menciut otomatis mulai dari awal.
+    var touch by remember { mutableIntStateOf(0) }
 
-    // Setiap ganti lagu: melebar 4 detik, lalu mengecil lagi.
-    LaunchedEffect(s.title) {
-        if (s.title.isNotEmpty()) {
-            expanded = true
-            delay(4000)
+    LaunchedEffect(expanded, touch) {
+        if (expanded) {
+            delay(AUTO_COLLAPSE_MS)
             expanded = false
         }
     }
@@ -198,17 +351,102 @@ private fun Island(
 
     Box(
         Modifier
-            .clip(RoundedCornerShape(24.dp))
+            .clip(RoundedCornerShape(28.dp))
             .background(Color.Black)
-            .animateContentSize(spring(dampingRatio = Spring.DampingRatioMediumBouncy))
-            .clickable { expanded = !expanded }
-            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .animateContentSize(
+                spring(
+                    dampingRatio = Spring.DampingRatioLowBouncy,
+                    stiffness = Spring.StiffnessMediumLow,
+                ),
+            ),
     ) {
         if (expanded) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.widthIn(min = 220.dp, max = 300.dp),
+            ExpandedCard(
+                s = s,
+                onCollapse = { expanded = false },
+                onInteract = { touch++ },
+                onPrev = onPrev,
+                onToggle = onToggle,
+                onNext = onNext,
+                onSeek = onSeek,
+                progress = progress,
+            )
+        } else {
+            // Tidak disentuh: hanya lirik. Belum ada lirik: cukup not kecil.
+            Box(
+                Modifier
+                    .tap { expanded = true }
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center,
             ) {
+                Crossfade(targetState = s.lyric ?: "\u266A", label = "island-lyric") { text ->
+                    BasicText(
+                        text = text,
+                        style = TextStyle(color = Color.White, fontSize = 13.sp),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(min = 24.dp, max = 260.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExpandedCard(
+    s: IslandUi,
+    onCollapse: () -> Unit,
+    onInteract: () -> Unit,
+    onPrev: () -> Unit,
+    onToggle: () -> Unit,
+    onNext: () -> Unit,
+    onSeek: (Long) -> Unit,
+    progress: () -> Pair<Long, Long>,
+) {
+    var pos by remember { mutableLongStateOf(0L) }
+    var dur by remember { mutableLongStateOf(0L) }
+    // Posisi jari saat menggeser bar (0..1); null kalau tidak sedang digeser.
+    var dragging by remember { mutableStateOf<Float?>(null) }
+
+    // Baca posisi sambil kartu terbuka dan lagu berjalan; saat jeda cukup sekali.
+    LaunchedEffect(s.playing, s.title) {
+        while (true) {
+            if (dragging == null) {
+                val (p, d) = progress()
+                pos = p
+                dur = d
+            }
+            if (!s.playing) break
+            delay(250)
+        }
+    }
+
+    val fraction = dragging ?: if (dur > 0) (pos.toFloat() / dur).coerceIn(0f, 1f) else 0f
+    val shownPos = dragging?.let { (it * dur).toLong() } ?: pos
+
+    Column(
+        Modifier
+            .widthIn(min = 300.dp, max = 340.dp)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .tap { onCollapse() },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            AsyncImage(
+                model = s.artwork,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(52.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFF2A2A2A)),
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
                 BasicText(
                     text = s.title,
                     style = TextStyle(
@@ -221,36 +459,69 @@ private fun Island(
                 )
                 BasicText(
                     text = s.artist,
-                    style = TextStyle(color = Color(0xFFB0B0B0), fontSize = 12.sp),
+                    style = TextStyle(color = Color(0xFFB0B0B0), fontSize = 13.sp),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Row(
-                    modifier = Modifier.padding(top = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(28.dp),
-                ) {
-                    IslandButton("\u23EE", onPrev)
-                    IslandButton(if (s.playing) "\u23F8" else "\u25B6", onToggle)
-                    IslandButton("\u23ED", onNext)
-                }
             }
-        } else {
-            BasicText(
-                text = "\u266A ${s.title}",
-                style = TextStyle(color = Color.White, fontSize = 13.sp),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 160.dp),
-            )
         }
-    }
-}
 
-@Composable
-private fun IslandButton(label: String, onClick: () -> Unit) {
-    BasicText(
-        text = label,
-        style = TextStyle(color = Color.White, fontSize = 20.sp),
-        modifier = Modifier.clickable(onClick = onClick),
-    )
-}
+        if (s.lyric != null) {
+            Spacer(Modifier.height(8.dp))
+            Crossfade(targetState = s.lyric, label = "island-card-lyric") { text ->
+                BasicText(
+                    text = text,
+                    style = TextStyle(color = Color.White, fontSize = 13.sp),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            BasicText(
+                text = formatTime(shownPos),
+                style = TextStyle(color = Color(0xFFB0B0B0), fontSize = 11.sp),
+            )
+            Spacer(Modifier.width(8.dp))
+            // Area sentuh 20dp supaya mudah dipegang, garis aslinya cuma 4dp.
+            Box(
+                Modifier
+                    .weight(1f)
+                    .height(20.dp)
+                    .pointerInput(dur) {
+                        detectTapGestures { o ->
+                            if (dur > 0 && size.width > 0) {
+                                val f = (o.x / size.width).coerceIn(0f, 1f)
+                                val target = (f * dur).toLong()
+                                onSeek(target)
+                                pos = target
+                                onInteract()
+                            }
+                        }
+                    }
+                    .pointerInput(dur) {
+                        detectHorizontalDragGestures(
+                            onDragStart = { o ->
+                                if (size.width > 0) dragging = (o.x / size.width).coerceIn(0f, 1f)
+                            },
+                            onHorizontalDrag = { change, _ ->
+                                if (size.width > 0) {
+                                    dragging = (change.position.x / size.width).coerceIn(0f, 1f)
+                                    onInteract()
+                                }
+                            },
+                            onDragEnd = {
+                                dragging?.let { f ->
+                                    if (dur > 0) {
+                                        val target = (f * dur).toLong()
+                                        onSeek(target)
+                                        pos = target
+                                    }
+                                }
+                                dragging = null
+                            },
+                            onDragCancel = { dragging = nul
