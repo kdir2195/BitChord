@@ -93,6 +93,14 @@ import kotlinx.coroutines.withContext
  */
 private const val LYRIC_PREFIX = "\u266A "
 
+// Ukuran jendela overlay dibuat TETAP (bukan WRAP_CONTENT) supaya animasi tidak
+// memaksa WindowManager menghitung ulang layout di setiap frame. Jendela hanya
+// diganti ukurannya sekali saat kartu akan dibuka atau selesai menutup.
+private const val WINDOW_WIDTH_DP = 360
+private const val WINDOW_COLLAPSED_DP = 52
+private const val WINDOW_EXPANDED_DP = 230
+private const val COLLAPSE_SETTLE_MS = 450L
+
 /** Berapa lama kartu yang terbuka dibiarkan sebelum menciut sendiri. */
 private const val AUTO_COLLAPSE_MS = 6000L
 
@@ -132,6 +140,9 @@ object IslandOverlay {
     private var owner: OverlayOwner? = null
     private var future: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
+    private var params: WindowManager.LayoutParams? = null
+    private var wm: WindowManager? = null
+    private var density = 1f
 
     // Lirik: utamanya dari PlaybackService (subtitle). Kalau sampai 3 detik
     // service belum memberi lirik, overlay mengambil sendiri sebagai cadangan.
@@ -194,6 +205,8 @@ object IslandOverlay {
             }
         }
         view = null
+        params = null
+        wm = null
         owner?.destroy()
         owner = null
         fetchJob?.cancel()
@@ -302,26 +315,64 @@ object IslandOverlay {
                             c.currentPosition to (c.duration.takeIf { d -> d != C.TIME_UNSET && d > 0 } ?: 0L)
                         } ?: (0L to 0L)
                     },
+                    onWindowExpanded = { applyWindow(it) },
+                    onVisible = { applyTouchable(it) },
                 )
             }
         }
+        density = app.resources.displayMetrics.density
         val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            (WINDOW_WIDTH_DP * density).toInt(),
+            (WINDOW_COLLAPSED_DP * density).toInt(),
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            // HARDWARE_ACCELERATED wajib: tanpa ini jendela non-Activity digambar
+            // lewat CPU dan animasi Compose jadi patah-patah.
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = (8 * app.resources.displayMetrics.density).toInt()
+            y = (8 * density).toInt()
         }
         try {
-            app.getSystemService(WindowManager::class.java).addView(v, lp)
+            val manager = app.getSystemService(WindowManager::class.java)
+            manager.addView(v, lp)
             view = v
             owner = o
+            params = lp
+            wm = manager
         } catch (e: Exception) {
             o.destroy()
+        }
+    }
+
+    private fun applyWindow(expanded: Boolean) {
+        val v = view ?: return
+        val lp = params ?: return
+        val h = ((if (expanded) WINDOW_EXPANDED_DP else WINDOW_COLLAPSED_DP) * density).toInt()
+        if (lp.height == h) return
+        lp.height = h
+        try {
+            wm?.updateViewLayout(v, lp)
+        } catch (e: Exception) {
+        }
+    }
+
+    /** Saat tidak ada yang ditampilkan, jendela tidak boleh menelan sentuhan ke app di bawahnya. */
+    private fun applyTouchable(touchable: Boolean) {
+        val v = view ?: return
+        val lp = params ?: return
+        val flags = if (touchable) {
+            lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        } else {
+            lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        if (flags == lp.flags) return
+        lp.flags = flags
+        try {
+            wm?.updateViewLayout(v, lp)
+        } catch (e: Exception) {
         }
     }
 }
@@ -334,6 +385,8 @@ private fun Island(
     onNext: () -> Unit,
     onSeek: (Long) -> Unit,
     progress: () -> Pair<Long, Long>,
+    onWindowExpanded: (Boolean) -> Unit,
+    onVisible: (Boolean) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
     // Naik setiap kali pengguna menyentuh sesuatu di kartu, supaya timer
@@ -347,8 +400,19 @@ private fun Island(
         }
     }
 
-    if (s.title.isEmpty() || (!s.playing && !expanded)) return
+    // Jendela dikecilkan lagi hanya setelah animasi menutup selesai.
+    LaunchedEffect(expanded) {
+        if (!expanded) {
+            delay(COLLAPSE_SETTLE_MS)
+            onWindowExpanded(false)
+        }
+    }
 
+    val visible = s.title.isNotEmpty() && (s.playing || expanded)
+    LaunchedEffect(visible) { onVisible(visible) }
+    if (!visible) return
+
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
     Box(
         Modifier
             .clip(RoundedCornerShape(28.dp))
@@ -375,7 +439,11 @@ private fun Island(
             // Tidak disentuh: hanya lirik. Belum ada lirik: cukup not kecil.
             Box(
                 Modifier
-                    .tap { expanded = true }
+                    .tap {
+                        // Jendela dibesarkan dulu, baru kartu mengembang.
+                        onWindowExpanded(true)
+                        expanded = true
+                    }
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -390,6 +458,7 @@ private fun Island(
                 }
             }
         }
+    }
     }
 }
 
