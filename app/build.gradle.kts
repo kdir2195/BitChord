@@ -325,6 +325,13 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.10.1")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
+    // Installs src/main/baseline-prof.txt on the device. Android compiles the
+    // profile in during install where it can, but some OEM builds defer that
+    // to a background dexopt that may not run for a sideloaded APK. This is
+    // what makes the profile apply on the first launch instead of waiting for
+    // the app to be optimised by the system some time later. Same version the
+    // watch app uses.
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     // ---- Media playback: Media3 / ExoPlayer ----
