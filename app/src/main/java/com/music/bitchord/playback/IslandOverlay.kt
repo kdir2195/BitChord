@@ -40,6 +40,8 @@ import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.LongState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -53,10 +55,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.BlendMode
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -64,15 +64,12 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -799,9 +796,14 @@ private fun ExpandedCard(
 private fun currentLine(lines: List<LyricLine>?, positionMs: Long): LyricLine? =
     lines?.lastOrNull { it.timeMs <= positionMs }
 
-/** Penampung hasil layout teks; sengaja bukan State supaya tidak memicu recompose berantai. */
-private class LayoutHolder {
-    var value: TextLayoutResult? = null
+/**
+ * Posisi x (px) tiap karakter + lebar teks. Dihitung SEKALI per baris saat teks
+ * selesai di-layout, lalu hanya dibaca saat menggambar; jadi per frame tidak ada
+ * layout ulang teks. Sengaja bukan State supaya tidak memicu recompose berantai.
+ */
+private class CaretMap {
+    var x: FloatArray = FloatArray(0)
+    var width: Float = 0f
 }
 
 /**
@@ -820,16 +822,29 @@ private fun LyricPill(s: IslandUi, position: () -> Long) {
         return
     }
 
-    // Posisi dibaca DI DALAM callback frame, jadi nilainya dipakai pada frame
-    // yang sama (tidak telat satu frame seperti kalau dibaca sesudahnya).
-    var pos by remember(lines) { mutableLongStateOf(position()) }
-    LaunchedEffect(lines) {
-        while (true) {
-            withFrameNanos { pos = position() }
+    // Posisi ini TIDAK dibaca saat komposisi (kecuali lewat derivedStateOf di bawah),
+    // hanya di lambda gambar/graphicsLayer. Jadi 60-120 kali per detik yang
+    // dikerjakan hanya fase gambar, bukan compose + layout ulang teks.
+    val pos = remember(lines) { mutableLongStateOf(position()) }
+    val playing = s.playing
+    LaunchedEffect(lines, playing) {
+        if (playing) {
+            while (true) {
+                withFrameNanos { pos.longValue = position() }
+            }
+        } else {
+            // Jeda: tidak perlu per frame, cukup sesekali (mis. kalau di-seek).
+            while (true) {
+                pos.longValue = position()
+                delay(250)
+            }
         }
     }
 
-    val index = lines.indexOfLast { it.timeMs <= pos }
+    // Recompose hanya saat BARIS berganti, bukan tiap frame.
+    val index by remember(lines) {
+        derivedStateOf { lines.indexOfLast { it.timeMs <= pos.longValue } }
+    }
     val line = lines.getOrNull(index)
     Box(Modifier.width(PILL_TEXT_WIDTH_DP.dp), contentAlignment = Alignment.Center) {
         Crossfade(targetState = line, label = "island-lyric") { l ->
@@ -854,73 +869,100 @@ private fun PillText(text: String) {
 }
 
 @Composable
-private fun KaraokeText(line: LyricLine, nextStartMs: Long?, pos: Long) {
+private fun KaraokeText(line: LyricLine, nextStartMs: Long?, pos: LongState) {
     val text = line.text
-    // Berapa karakter yang sudah dinyanyikan (pecahan, supaya sapuannya halus).
-    val revealed = if (line.isWordSynced || line.hasKnownEnd) {
-        line.revealedChars(pos)
-    } else {
-        // Lirik per baris tanpa waktu per kata: sapu merata sepanjang baris.
-        val slot = ((nextStartMs ?: (line.timeMs + 4000L)) - line.timeMs).coerceAtLeast(1L)
-        val sing = minOf(slot, maxOf(1200L, text.length * 80L))
-        ((pos - line.timeMs).toFloat() / sing).coerceIn(0f, 1f) * text.length
-    }.coerceIn(0f, text.length.toFloat())
-    val full = revealed.toInt()
-    val frac = revealed - full
+    val carets = remember(line) { CaretMap() }
+    var viewport by remember(line) { mutableIntStateOf(0) }
+    // Naik sekali tiap teks selesai di-layout, supaya lambda gambar ikut membaca ukuran baru.
+    var layoutTick by remember(line) { mutableIntStateOf(0) }
+    // Jarak kosong kecil di ujung kiri/kanan supaya huruf pertama dan terakhir tidak mepet.
+    val edgePad = with(LocalDensity.current) { 6.dp.toPx() }
 
-    val annotated = buildAnnotatedString {
-        append(text)
-        if (full > 0) addStyle(SpanStyle(color = Color.White), 0, full)
-        if (full < text.length) {
-            addStyle(SpanStyle(color = lerp(UNSUNG, Color.White, frac)), full, full + 1)
-            if (full + 1 < text.length) addStyle(SpanStyle(color = UNSUNG), full + 1, text.length)
+    // Berapa karakter yang sudah dinyanyikan (pecahan, supaya sapuannya halus).
+    val revealedChars: () -> Float = {
+        val p = pos.longValue
+        val r = if (line.isWordSynced || line.hasKnownEnd) {
+            line.revealedChars(p)
+        } else {
+            // Lirik per baris tanpa waktu per kata: sapu merata sepanjang baris.
+            val slot = ((nextStartMs ?: (line.timeMs + 4000L)) - line.timeMs).coerceAtLeast(1L)
+            val sing = minOf(slot, maxOf(1200L, text.length * 80L))
+            ((p - line.timeMs).toFloat() / sing).coerceIn(0f, 1f) * text.length
+        }
+        r.coerceIn(0f, text.length.toFloat())
+    }
+
+    // Posisi x (px, di dalam teks) tempat warna putih berhenti.
+    val sweepX: () -> Float = {
+        val c = carets.x
+        if (c.size < 2) {
+            0f
+        } else {
+            val r = revealedChars()
+            val i = r.toInt().coerceAtMost(c.size - 2)
+            val f = (r - i).coerceIn(0f, 1f)
+            c[i] + (c[i + 1] - c[i]) * f
         }
     }
 
-    val holder = remember(line) { LayoutHolder() }
-    var viewport by remember { mutableIntStateOf(0) }
-    val layout = holder.value
-    val textW = layout?.size?.width ?: 0
-    val caret = layout?.getHorizontalPosition(full.coerceAtMost(text.length), true) ?: 0f
     // Teks pendek: di tengah. Teks panjang: geser agar bagian yang sedang
-    // dinyanyikan tetap kira-kira di 55% lebar pil.
-    val offsetX = if (textW <= viewport) {
-        (viewport - textW) / 2
-    } else {
-        -(caret - viewport * 0.55f).coerceIn(0f, (textW - viewport).toFloat()).toInt()
+    // dinyanyikan tetap kira-kira di 55% lebar pil, ujung kiri/kanan tetap utuh.
+    val scrollX: () -> Float = scroll@{
+        if (layoutTick < 0) return@scroll 0f // tidak pernah terjadi; hanya agar ikut update saat layout selesai
+        val textW = carets.width
+        val vp = viewport.toFloat()
+        if (textW + 2 * edgePad <= vp) {
+            (vp - textW) / 2f
+        } else {
+            val maxShift = textW + 2 * edgePad - vp
+            edgePad - (sweepX() - vp * 0.55f).coerceIn(0f, maxShift)
+        }
     }
 
     Box(
         Modifier
             .fillMaxWidth()
             .onSizeChanged { viewport = it.width }
-            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-            .drawWithContent {
-                drawContent()
-                // Tepi kiri dan kanan memudar, seperti di Auvalys.
-                drawRect(
-                    brush = Brush.horizontalGradient(
-                        0f to Color.Transparent,
-                        0.1f to Color.Black,
-                        0.9f to Color.Black,
-                        1f to Color.Transparent,
-                    ),
-                    blendMode = BlendMode.DstIn,
-                )
-            }
             .clipToBounds(),
     ) {
-        BasicText(
-            text = annotated,
-            style = TextStyle(color = Color.White, fontSize = 13.sp),
-            softWrap = false,
-            maxLines = 1,
-            overflow = TextOverflow.Clip,
-            onTextLayout = { holder.value = it },
-            modifier = Modifier
+        Box(
+            Modifier
                 .wrapContentWidth(Alignment.Start, unbounded = true)
-                .offset { IntOffset(offsetX, 0) },
-        )
+                // Geser lewat layer: hanya fase gambar yang jalan tiap frame.
+                .graphicsLayer { translationX = scrollX() },
+        ) {
+            // Lapisan abu-abu (belum dinyanyikan): digambar dari titik sapuan ke kanan.
+            BasicText(
+                text = text,
+                style = TextStyle(color = UNSUNG, fontSize = 13.sp),
+                softWrap = false,
+                maxLines = 1,
+                overflow = TextOverflow.Clip,
+                onTextLayout = { r ->
+                    carets.x = FloatArray(text.length + 1) { i -> r.getHorizontalPosition(i, true) }
+                    carets.width = r.size.width.toFloat()
+                    layoutTick++
+                },
+                modifier = Modifier.drawWithContent {
+                    clipRect(left = sweepX(), top = 0f, right = size.width, bottom = size.height) {
+                        this@drawWithContent.drawContent()
+                    }
+                },
+            )
+            // Lapisan putih (sudah dinyanyikan): digambar dari kiri sampai titik sapuan.
+            BasicText(
+                text = text,
+                style = TextStyle(color = Color.White, fontSize = 13.sp),
+                softWrap = false,
+                maxLines = 1,
+                overflow = TextOverflow.Clip,
+                modifier = Modifier.drawWithContent {
+                    clipRect(left = 0f, top = 0f, right = sweepX(), bottom = size.height) {
+                        this@drawWithContent.drawContent()
+                    }
+                },
+            )
+        }
     }
 }
 
