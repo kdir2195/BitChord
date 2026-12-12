@@ -25,7 +25,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
@@ -46,15 +48,28 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -83,9 +98,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.runtime.withFrameNanos
 
 /**
  * PlaybackService menaruh baris lirik yang sedang dinyanyikan di
@@ -99,8 +114,35 @@ private const val LYRIC_PREFIX = "\u266A "
 // diganti ukurannya sekali saat kartu akan dibuka atau selesai menutup.
 private const val WINDOW_WIDTH_DP = 360
 private const val WINDOW_COLLAPSED_DP = 52
-private const val WINDOW_EXPANDED_DP = 230
-private const val COLLAPSE_SETTLE_MS = 450L
+
+/** Ukuran besar sementara selama animasi buka/tutup, supaya isi tidak terpotong. */
+private const val WINDOW_BIG_HEIGHT_DP = 250
+
+/** Jeda setelah ukuran pil/kartu berhenti berubah, baru jendela dipas ke ukurannya. */
+private const val WINDOW_SETTLE_MS = 250L
+
+/** Ruang cadangan di sekeliling kartu yang terbuka, supaya perubahan kecil tidak terpotong. */
+private const val WINDOW_OPEN_MARGIN_DP = 12
+
+/**
+ * Lirik ditampilkan sedikit lebih awal dari posisi lagu untuk menutup jeda
+ * gambar (frame) dan pembacaan posisi. Naikkan kalau lirik masih terasa
+ * telat, turunkan kalau terasa terlalu cepat.
+ */
+private const val LYRIC_LEAD_MS = 100L
+
+/**
+ * Posisi lagu untuk lirik: posisi pemutar + [LYRIC_LEAD_MS], dikurangi offset
+ * lirik yang diatur pengguna di app (rumus yang sama dengan pemutar utama).
+ */
+private fun lyricPosition(rawPositionMs: Long): Long =
+    (rawPositionMs + LYRIC_LEAD_MS - AppSettings.lyricsOffsetMs.value).coerceAtLeast(0L)
+
+/** Lebar area teks lirik di pil (pil = ini + padding 14dp kiri-kanan). */
+private const val PILL_TEXT_WIDTH_DP = 182
+
+/** Warna kata yang belum dinyanyikan; yang sudah dinyanyikan putih penuh. */
+private val UNSUNG = Color(0x66FFFFFF)
 
 /** Berapa lama kartu yang terbuka dibiarkan sebelum menciut sendiri. */
 private const val AUTO_COLLAPSE_MS = 6000L
@@ -111,8 +153,10 @@ private data class IslandUi(
     val playing: Boolean = false,
     /** Uri atau ByteArray; keduanya bisa langsung dimakan Coil. */
     val artwork: Any? = null,
-    /** Baris lirik saat ini, null kalau belum ada lirik. */
+    /** Baris lirik dari service (teks saja); cadangan kalau [lines] kosong. */
     val lyric: String? = null,
+    /** Seluruh lirik beserta waktu per kata, untuk efek karaoke. */
+    val lines: List<LyricLine>? = null,
 )
 
 /** Pemilik lifecycle palsu supaya ComposeView bisa hidup di luar Activity. */
@@ -150,11 +194,9 @@ object IslandOverlay {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var base = IslandUi()
     private var serviceLyric: String? = null
-    private var ownLyric: String? = null
     private var ownLines: List<LyricLine>? = null
     private var trackId: String? = null
     private var fetchJob: Job? = null
-    private var tickJob: Job? = null
 
     private val listener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) = update(player)
@@ -178,13 +220,6 @@ object IslandOverlay {
             c.addListener(listener)
             update(c)
             show(app)
-            tickJob?.cancel()
-            tickJob = scope.launch {
-                while (isActive) {
-                    tick()
-                    delay(400)
-                }
-            }
         }, ContextCompat.getMainExecutor(app))
     }
 
@@ -211,7 +246,6 @@ object IslandOverlay {
         owner?.destroy()
         owner = null
         fetchJob?.cancel()
-        tickJob?.cancel()
         trackId = null
         controller?.removeListener(listener)
         future?.let { MediaController.releaseFuture(it) }
@@ -231,7 +265,6 @@ object IslandOverlay {
         if (id != trackId) {
             trackId = id
             ownLines = null
-            ownLyric = null
             fetchOwnLyrics(p)
         }
         base = IslandUi(
@@ -244,10 +277,10 @@ object IslandOverlay {
     }
 
     private fun publish() {
-        ui.value = base.copy(lyric = serviceLyric ?: ownLyric)
+        ui.value = base.copy(lyric = serviceLyric, lines = ownLines)
     }
 
-    /** Cadangan: ambil lirik sendiri kalau service belum memberi lirik setelah 3 detik. */
+    /** Ambil lirik lengkap (dengan waktu per kata) untuk efek karaoke di pil. */
     private fun fetchOwnLyrics(p: Player) {
         fetchJob?.cancel()
         val item = p.currentMediaItem ?: return
@@ -257,8 +290,8 @@ object IslandOverlay {
         val artist = (item.mediaMetadata.artist ?: item.mediaMetadata.albumArtist)?.toString().orEmpty()
         val album = item.mediaMetadata.albumTitle?.toString()
         fetchJob = scope.launch {
-            delay(3000)
-            if (serviceLyric != null || trackId != id) return@launch
+            delay(500)
+            if (trackId != id) return@launch
             if (!AppSettings.syncedLyrics.value) return@launch
             val duration = controller?.duration?.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
             val found = withContext(Dispatchers.IO) {
@@ -277,22 +310,8 @@ object IslandOverlay {
             }
             if (trackId == id) {
                 ownLines = found?.lines
-                tick()
+                publish()
             }
-        }
-    }
-
-    /** Cari baris lirik cadangan yang sesuai posisi lagu sekarang. */
-    private fun tick() {
-        val c = controller ?: return
-        val lines = ownLines
-        if (lines.isNullOrEmpty() || serviceLyric != null || !c.isPlaying) return
-        val pos = c.currentPosition
-        val line = lines.lastOrNull { it.timeMs <= pos }
-        val text = line?.takeIf { !it.isGap && it.text.isNotBlank() }?.text
-        if (text != ownLyric) {
-            ownLyric = text
-            publish()
         }
     }
 
@@ -316,7 +335,9 @@ object IslandOverlay {
                             c.currentPosition to (c.duration.takeIf { d -> d != C.TIME_UNSET && d > 0 } ?: 0L)
                         } ?: (0L to 0L)
                     },
-                    onWindowExpanded = { applyWindow(it) },
+                    position = { lyricPosition(controller?.currentPosition ?: 0L) },
+                    onWindowBig = { applyWindowBig() },
+                    onWindowFit = { w, h, open -> applyWindowFit(w, h, open) },
                     onVisible = { applyTouchable(it) },
                 )
             }
@@ -348,11 +369,26 @@ object IslandOverlay {
         }
     }
 
-    private fun applyWindow(expanded: Boolean) {
+    /** Besar sementara selama animasi. */
+    private fun applyWindowBig() {
+        resizeWindow((WINDOW_WIDTH_DP * density).toInt(), (WINDOW_BIG_HEIGHT_DP * density).toInt())
+    }
+
+    /**
+     * Pas ke ukuran isi (pil atau kartu). Area transparan di kiri-kanan pil
+     * ikut menelan sentuhan, jadi jendela dibuat sekecil isinya supaya tombol
+     * aplikasi di sampingnya tetap bisa ditekan.
+     */
+    private fun applyWindowFit(w: Int, h: Int, open: Boolean) {
+        val pad = if (open) (WINDOW_OPEN_MARGIN_DP * density).toInt() else 0
+        resizeWindow(w + 2 * pad, h + pad)
+    }
+
+    private fun resizeWindow(w: Int, h: Int) {
         val v = view ?: return
         val lp = params ?: return
-        val h = ((if (expanded) WINDOW_EXPANDED_DP else WINDOW_COLLAPSED_DP) * density).toInt()
-        if (lp.height == h) return
+        if (lp.width == w && lp.height == h) return
+        lp.width = w
         lp.height = h
         try {
             wm?.updateViewLayout(v, lp)
@@ -386,10 +422,13 @@ private fun Island(
     onNext: () -> Unit,
     onSeek: (Long) -> Unit,
     progress: () -> Pair<Long, Long>,
-    onWindowExpanded: (Boolean) -> Unit,
+    position: () -> Long,
+    onWindowBig: () -> Unit,
+    onWindowFit: (Int, Int, Boolean) -> Unit,
     onVisible: (Boolean) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
+    var islandSize by remember { mutableStateOf(IntSize.Zero) }
     // Naik setiap kali pengguna menyentuh sesuatu di kartu, supaya timer
     // menciut otomatis mulai dari awal.
     var touch by remember { mutableIntStateOf(0) }
@@ -401,11 +440,13 @@ private fun Island(
         }
     }
 
-    // Jendela dikecilkan lagi hanya setelah animasi menutup selesai.
-    LaunchedEffect(expanded) {
-        if (!expanded) {
-            delay(COLLAPSE_SETTLE_MS)
-            onWindowExpanded(false)
+    // Selama buka/tutup jendela dibuat besar; begitu ukuran isi berhenti
+    // berubah, jendela dipas ke ukuran isinya.
+    LaunchedEffect(expanded) { onWindowBig() }
+    LaunchedEffect(islandSize, expanded) {
+        delay(WINDOW_SETTLE_MS)
+        if (islandSize != IntSize.Zero) {
+            onWindowFit(islandSize.width, islandSize.height, expanded)
         }
     }
 
@@ -416,6 +457,8 @@ private fun Island(
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
     Box(
         Modifier
+            // Paling luar: mengukur ukuran yang benar-benar terlihat (sesudah animasi).
+            .onSizeChanged { islandSize = it }
             .clip(RoundedCornerShape(28.dp))
             .background(Color.Black)
             .animateContentSize(
@@ -437,26 +480,18 @@ private fun Island(
                 progress = progress,
             )
         } else {
-            // Tidak disentuh: hanya lirik. Belum ada lirik: cukup not kecil.
+            // Tidak disentuh: hanya lirik, karaoke per kata.
             Box(
                 Modifier
                     .tap {
                         // Jendela dibesarkan dulu, baru kartu mengembang.
-                        onWindowExpanded(true)
+                        onWindowBig()
                         expanded = true
                     }
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                    .padding(horizontal = 14.dp, vertical = 9.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Crossfade(targetState = s.lyric ?: "\u266A", label = "island-lyric") { text ->
-                    BasicText(
-                        text = text,
-                        style = TextStyle(color = Color.White, fontSize = 13.sp),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(min = 24.dp, max = 260.dp),
-                    )
-                }
+                LyricPill(s, position)
             }
         }
     }
@@ -476,16 +511,18 @@ private fun ExpandedCard(
 ) {
     var pos by remember { mutableLongStateOf(0L) }
     var dur by remember { mutableLongStateOf(0L) }
+    var lyricNow by remember { mutableStateOf(s.lyric) }
     // Posisi jari saat menggeser bar (0..1); null kalau tidak sedang digeser.
     var dragging by remember { mutableStateOf<Float?>(null) }
 
     // Baca posisi sambil kartu terbuka dan lagu berjalan; saat jeda cukup sekali.
-    LaunchedEffect(s.playing, s.title) {
+    LaunchedEffect(s.playing, s.title, s.lines) {
         while (true) {
             if (dragging == null) {
                 val (p, d) = progress()
                 pos = p
                 dur = d
+                lyricNow = currentLine(s.lines, lyricPosition(p))?.text?.takeIf { it.isNotBlank() } ?: s.lyric
             }
             if (!s.playing) break
             delay(250)
@@ -536,9 +573,10 @@ private fun ExpandedCard(
             }
         }
 
-        if (s.lyric != null) {
+        val shownLyric = lyricNow
+        if (shownLyric != null) {
             Spacer(Modifier.height(8.dp))
-            Crossfade(targetState = s.lyric, label = "island-card-lyric") { text ->
+            Crossfade(targetState = shownLyric, label = "island-card-lyric") { text ->
                 BasicText(
                     text = text,
                     style = TextStyle(color = Color.White, fontSize = 13.sp),
@@ -634,6 +672,135 @@ private fun ExpandedCard(
             }
             IslandIcon(Icons.Rounded.SkipNext, 28.dp) { onNext(); onInteract() }
         }
+    }
+}
+
+/** Baris yang sedang dinyanyikan pada [positionMs]; null kalau belum mulai. */
+private fun currentLine(lines: List<LyricLine>?, positionMs: Long): LyricLine? =
+    lines?.lastOrNull { it.timeMs <= positionMs }
+
+/** Penampung hasil layout teks; sengaja bukan State supaya tidak memicu recompose berantai. */
+private class LayoutHolder {
+    var value: TextLayoutResult? = null
+}
+
+/**
+ * Lirik di pil. Kalau lirik lengkap tersedia, tampil karaoke (kata yang sudah
+ * dinyanyikan memutih, sisanya abu-abu, baris menggeser mengikuti kata).
+ * Kalau tidak, cukup teks statis dari service.
+ */
+@Composable
+private fun LyricPill(s: IslandUi, position: () -> Long) {
+    val lines = s.lines
+    if (lines.isNullOrEmpty()) {
+        // Belum ada lirik lengkap: teks dari service, atau judul lagu kalau tidak ada.
+        Box(Modifier.width(PILL_TEXT_WIDTH_DP.dp), contentAlignment = Alignment.Center) {
+            PillText(s.lyric ?: s.title)
+        }
+        return
+    }
+
+    // Posisi dibaca DI DALAM callback frame, jadi nilainya dipakai pada frame
+    // yang sama (tidak telat satu frame seperti kalau dibaca sesudahnya).
+    var pos by remember(lines) { mutableLongStateOf(position()) }
+    LaunchedEffect(lines) {
+        while (true) {
+            withFrameNanos { pos = position() }
+        }
+    }
+
+    val index = lines.indexOfLast { it.timeMs <= pos }
+    val line = lines.getOrNull(index)
+    Box(Modifier.width(PILL_TEXT_WIDTH_DP.dp), contentAlignment = Alignment.Center) {
+        Crossfade(targetState = line, label = "island-lyric") { l ->
+            if (l == null || l.isGap) {
+                // Intro atau bagian instrumental: tampilkan judul lagu.
+                PillText(s.title)
+            } else {
+                KaraokeText(l, lines.getOrNull(lines.indexOf(l) + 1)?.timeMs, pos)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PillText(text: String) {
+    BasicText(
+        text = text,
+        style = TextStyle(color = Color.White, fontSize = 13.sp),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+@Composable
+private fun KaraokeText(line: LyricLine, nextStartMs: Long?, pos: Long) {
+    val text = line.text
+    // Berapa karakter yang sudah dinyanyikan (pecahan, supaya sapuannya halus).
+    val revealed = if (line.isWordSynced || line.hasKnownEnd) {
+        line.revealedChars(pos)
+    } else {
+        // Lirik per baris tanpa waktu per kata: sapu merata sepanjang baris.
+        val slot = ((nextStartMs ?: (line.timeMs + 4000L)) - line.timeMs).coerceAtLeast(1L)
+        val sing = minOf(slot, maxOf(1200L, text.length * 80L))
+        ((pos - line.timeMs).toFloat() / sing).coerceIn(0f, 1f) * text.length
+    }.coerceIn(0f, text.length.toFloat())
+    val full = revealed.toInt()
+    val frac = revealed - full
+
+    val annotated = buildAnnotatedString {
+        append(text)
+        if (full > 0) addStyle(SpanStyle(color = Color.White), 0, full)
+        if (full < text.length) {
+            addStyle(SpanStyle(color = lerp(UNSUNG, Color.White, frac)), full, full + 1)
+            if (full + 1 < text.length) addStyle(SpanStyle(color = UNSUNG), full + 1, text.length)
+        }
+    }
+
+    val holder = remember(line) { LayoutHolder() }
+    var viewport by remember { mutableIntStateOf(0) }
+    val layout = holder.value
+    val textW = layout?.size?.width ?: 0
+    val caret = layout?.getHorizontalPosition(full.coerceAtMost(text.length), true) ?: 0f
+    // Teks pendek: di tengah. Teks panjang: geser agar bagian yang sedang
+    // dinyanyikan tetap kira-kira di 55% lebar pil.
+    val offsetX = if (textW <= viewport) {
+        (viewport - textW) / 2
+    } else {
+        -(caret - viewport * 0.55f).coerceIn(0f, (textW - viewport).toFloat()).toInt()
+    }
+
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .onSizeChanged { viewport = it.width }
+            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+            .drawWithContent {
+                drawContent()
+                // Tepi kiri dan kanan memudar, seperti di Auvalys.
+                drawRect(
+                    brush = Brush.horizontalGradient(
+                        0f to Color.Transparent,
+                        0.1f to Color.Black,
+                        0.9f to Color.Black,
+                        1f to Color.Transparent,
+                    ),
+                    blendMode = BlendMode.DstIn,
+                )
+            }
+            .clipToBounds(),
+    ) {
+        BasicText(
+            text = annotated,
+            style = TextStyle(color = Color.White, fontSize = 13.sp),
+            softWrap = false,
+            maxLines = 1,
+            overflow = TextOverflow.Clip,
+            onTextLayout = { holder.value = it },
+            modifier = Modifier
+                .wrapContentWidth(Alignment.Start, unbounded = true)
+                .offset { IntOffset(offsetX, 0) },
+        )
     }
 }
 
