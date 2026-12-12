@@ -49,12 +49,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.graphics.BlendMode
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -67,6 +62,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -764,30 +760,20 @@ private fun KaraokeText(line: LyricLine, nextStartMs: Long?, pos: Long) {
     val caret = layout?.getHorizontalPosition(full.coerceAtMost(text.length), true) ?: 0f
     // Teks pendek: di tengah. Teks panjang: geser agar bagian yang sedang
     // dinyanyikan tetap kira-kira di 55% lebar pil.
-    val offsetX = if (textW <= viewport) {
+    // Jarak kosong kecil di ujung kiri/kanan supaya huruf pertama dan terakhir
+    // tidak mepet/terpotong tepi area teks.
+    val edgePad = with(LocalDensity.current) { 6.dp.toPx() }
+    val offsetX = if (textW + 2 * edgePad <= viewport) {
         (viewport - textW) / 2
     } else {
-        -(caret - viewport * 0.55f).coerceIn(0f, (textW - viewport).toFloat()).toInt()
+        val maxShift = (textW + 2 * edgePad - viewport).coerceAtLeast(0f)
+        (edgePad - (caret - viewport * 0.55f).coerceIn(0f, maxShift)).toInt()
     }
 
     Box(
         Modifier
             .fillMaxWidth()
             .onSizeChanged { viewport = it.width }
-            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-            .drawWithContent {
-                drawContent()
-                // Tepi kiri dan kanan memudar, seperti di Auvalys.
-                drawRect(
-                    brush = Brush.horizontalGradient(
-                        0f to Color.Transparent,
-                        0.1f to Color.Black,
-                        0.9f to Color.Black,
-                        1f to Color.Transparent,
-                    ),
-                    blendMode = BlendMode.DstIn,
-                )
-            }
             .clipToBounds(),
     ) {
         BasicText(
