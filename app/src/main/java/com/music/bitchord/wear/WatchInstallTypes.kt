@@ -1,9 +1,8 @@
 package com.music.bitchord.wear
 
 /**
- * What Settings → "BitChord for Wear OS" draws, kept apart from
- * [WatchInstaller] so the TV build — which replaces that file with a stub —
- * still has the types.
+ * What Settings → "BitChord for Wear OS" draws. The first-install pairing
+ * states went with the ADB client they described.
  */
 data class WatchEntry(
     /** The Wearable node id: what every message to this watch is addressed to. */
@@ -40,24 +39,4 @@ sealed interface WatchUpdateState {
     /** On the watch now; the installer may want a tap there. */
     data class Sent(val nodeId: String) : WatchUpdateState
     data class Failed(val nodeId: String, val reason: String) : WatchUpdateState
-}
-
-/**
- * The first install, which only ADB can do without the Play Store: this phone
- * is the ADB client, over the watch's Wireless debugging, on the same Wi-Fi.
- */
-sealed interface WatchPairingState {
-    data object Idle : WatchPairingState
-
-    /** Looking on the Wi-Fi for a watch showing its pairing code. */
-    data object Searching : WatchPairingState
-
-    /** A watch's pairing service is up; waiting for the six digits. */
-    data class Found(val host: String) : WatchPairingState
-    data object Pairing : WatchPairingState
-
-    /** Paired and connected; the APK is going over. */
-    data object Installing : WatchPairingState
-    data object Installed : WatchPairingState
-    data class Failed(val reason: String) : WatchPairingState
 }

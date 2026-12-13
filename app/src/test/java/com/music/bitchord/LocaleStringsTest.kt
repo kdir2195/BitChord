@@ -56,8 +56,8 @@ class LocaleStringsTest(private val tag: String) {
         /**
          * App language tags are BCP-47 (`zh-CN` / `zh-TW`) while Android
          * resource directories use `-r` regions (`values-zh`, `values-zh-rTW`).
-         * Mirrors what Android resolves at runtime: Simplified is the bare
-         * `zh` catalogue, Traditional is `zh-rTW`.
+         * Mirrors what Android resolves at runtime. Only `id` needs a folder
+         * now; the other catalogues were removed to keep the APK small.
          */
         internal fun tagToQualifier(tag: String): String = when (tag) {
             "zh-CN" -> "zh"
