@@ -59,25 +59,15 @@ import java.util.Locale
  */
 data class AppLanguage(val tag: String, val nameRes: Int)
 
+/**
+ * The languages this build carries. Every other catalogue (es, fr, de, pl, pt,
+ * hi, ja, ru, zh, he, it, tr, th, vi, ko) was removed from res/ to keep the APK
+ * small, so offering it here would only switch the app to English. Keep this
+ * list and res/xml/locales_config.xml in step with the values-* folders.
+ */
 val SUPPORTED_LANGUAGES = listOf(
     AppLanguage("en", R.string.english),
-    AppLanguage("es", R.string.spanish),
-    AppLanguage("fr", R.string.french),
-    AppLanguage("de", R.string.german),
-    AppLanguage("pl", R.string.polish),
-    AppLanguage("pt", R.string.portuguese),
     AppLanguage("id", R.string.indonesian),
-    AppLanguage("hi", R.string.hindi),
-    AppLanguage("ja", R.string.japanese),
-    AppLanguage("ru", R.string.russian),
-    AppLanguage("zh-CN", R.string.chinese_simplified),
-    AppLanguage("zh-TW", R.string.chinese_traditional),
-    AppLanguage("he", R.string.hebrew),
-    AppLanguage("it", R.string.italian),
-    AppLanguage("tr", R.string.turkish),
-    AppLanguage("th", R.string.thai),
-    AppLanguage("vi", R.string.vietnamese),
-    AppLanguage("ko", R.string.korean),
 )
 
 fun languageDisplayNameRes(languageTag: String): Int {
