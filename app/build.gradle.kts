@@ -119,7 +119,21 @@ android {
         abi {
             isEnable = true
             reset()
-            include("armeabi-v7a", "arm64-v8a", "x86_64")
+            /*
+             * 64-bit ARM only, plus one universal APK. That is two files from
+             * assembleProdRelease instead of four: the arm64-v8a split, which
+             * every phone from the last several years takes, and the universal
+             * one as the fallback the in-app updater looks for when no split
+             * matches (see AppUpdateChecker.selectUpdateApk).
+             *
+             * The dropped ABIs are armeabi-v7a (32-bit phones) and x86_64
+             * (emulators and some Chromebooks). A 32-bit-only phone that
+             * installs the universal APK has no arm64 libraries to load, so it
+             * starts and fails at the first native call. Put either name back
+             * here if that has to be supported again; nothing else in the
+             * build assumes the list.
+             */
+            include("arm64-v8a")
             isUniversalApk = true
         }
     }
@@ -230,8 +244,8 @@ android {
             pickFirsts += setOf("META-INF/LICENSE.md", "META-INF/LICENSE.txt", "META-INF/NOTICE.md")
             // BouncyCastle data nothing here reads (~1.2 MB): the Picnic
             // post-quantum signature tables and the certificate-path
-            // reviewer's message bundles. SMBJ, libadb and the watch
-            // installer only use digests, AES/GCM, HKDF and the X.509 builder.
+            // reviewer's message bundles. SMBJ only uses digests, AES/GCM and
+            // the X.509 builder.
             excludes += setOf(
                 "org/bouncycastle/pqc/**",
                 "org/bouncycastle/x509/CertPathReviewerMessages*.properties",
@@ -473,16 +487,12 @@ dependencies {
     // Opens the watch app after an update, so its install prompt is on screen.
     implementation("androidx.wear:wear-remote-interactions:1.1.0")
 
-    // ---- "BitChord for Wear OS": the first install onto a watch ----
-    // Without the Play Store only ADB can install on a watch, so this phone is
-    // the ADB client, over the watch's Wireless debugging — see WatchInstaller.
-    // GPL-3.0/Apache-2.0 dual-licensed. Its own BouncyCastle (jdk15to18) is the
-    // same classes as the jdk18on one SMBJ already brings, so it is excluded;
-    // bcpkix supplies the certificate the ADB client identifies itself with.
-    implementation("com.github.MuntashirAkon:libadb-android:3.1.1") {
-        exclude(group = "org.bouncycastle")
-    }
-    implementation("org.conscrypt:conscrypt-android:2.5.3")
+    // ---- "BitChord for Wear OS" ----
+    // The first install onto a watch used to run over ADB from this phone
+    // (libadb-android + conscrypt, ~2 MB of native code). Both were removed to
+    // keep the APK small; a watch that already has BitChord still updates over
+    // the Wearable channel, see WatchInstaller. SMBJ needs this BouncyCastle
+    // artifact on its own, so it stays.
     implementation("org.bouncycastle:bcpkix-jdk18on:1.85")
 
     testImplementation("junit:junit:4.13.2")
